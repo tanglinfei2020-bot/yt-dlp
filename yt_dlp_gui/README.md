@@ -25,9 +25,10 @@ run_gui.bat
 | 队列与并发 | 后台线程执行，信号量控制最大并发任务数，超出自动排队 |
 | 断点续传 | 暂停保留 `.part` 文件，继续时自动续传；失败任务可一键重试 |
 | 迷你模式 | 置顶小窗展示活动下载的进度、速度与剩余时间 |
+| 运行日志 | 底部日志面板实时呈现完整下载过程，按级别着色（DEBUG/INFO/WARNING/ERROR），含错误堆栈，支持一键清空 |
 | 主题 | 浅色 / 深色一键切换，配置持久化 |
 | 统计 | 侧栏展示各状态任务数量与已完成下载总字节 |
-| 网络选项 | 代理、限速、浏览器 Cookie 导入、FFmpeg 路径 |
+| 网络选项 | 代理、限速、浏览器 Cookie 导入、FFmpeg 路径；未显式配置代理时自动继承 Windows 系统代理 |
 | 媒体选项 | 仅音频（MP3/M4A）、普通/自动字幕、缩略图嵌入 |
 
 ## 格式预设说明
@@ -51,6 +52,7 @@ yt_dlp_gui/
 ├── app.py               # 主窗口、迷你模式与全部交互
 ├── dialogs.py           # 添加下载对话框、设置对话框
 ├── download_manager.py  # 后台下载引擎（线程 + YoutubeDL + 进度钩子）
+├── log_bridge.py        # 日志桥接（logger 协议 → 线程安全队列）
 ├── settings.py          # 配置数据类与 JSON 持久化
 └── theme.py             # 浅色/深色 ttk 主题
 ```
@@ -59,4 +61,7 @@ yt_dlp_gui/
 
 - **线程模型**：每个任务在独立守护线程中运行 `YoutubeDL`，通过信号量限制并发；UI 线程每秒轮询刷新，工作线程不直接操作控件，保证 tkinter 线程安全。
 - **状态机**：`queued → downloading → completed / failed / paused / cancelled`；暂停通过钩子抛出 `DownloadCancelled` 实现，恢复时利用 yt-dlp 的 `continuedl` 能力续传。
+- **日志链路**：`YoutubeDL` 的 `logger` 参数接入 `log_bridge.GuiLogger`，与任务生命周期事件、异常堆栈一同进入队列，UI 轮询消费并按级别着色。
+- **代理解析**：显式配置 → Windows 注册表系统代理 → 环境变量，逐级回退，解决注入环境变量干扰系统代理识别的问题。
+- **FFmpeg 兜底**：启动时探测 FFmpeg（显式路径优先，其次 PATH）；缺失时视频任务自动回退为含音轨的单文件格式并在日志告警，避免产出无法播放的分离流。
 - **数据契约**：任务状态集中在 `DownloadTask` 数据类，与 yt-dlp 的 info dict 解耦，便于后续扩展列与分类。

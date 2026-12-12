@@ -121,7 +121,20 @@ class MainWindow(tk.Tk):
     def _build_content(self, parent) -> None:
         content = ttk.Frame(parent, padding=(12, 8))
         content.pack(side="left", fill="both", expand=True)
-        self.tree = ttk.Treeview(content, columns=COLUMNS, show="headings",
+        paned = tk.PanedWindow(content, orient="vertical",
+                               bg=self.colors["border"], sashwidth=5, bd=0)
+        paned.pack(fill="both", expand=True)
+        list_frame = ttk.Frame(paned)
+        log_frame = ttk.Frame(paned)
+        paned.add(list_frame, stretch="first")
+        paned.add(log_frame, stretch="never")
+        self._build_download_tree(list_frame)
+        self._build_log_panel(log_frame)
+        self._sort_state = {"column": "title", "reverse": False}
+        self._build_context_menu()
+
+    def _build_download_tree(self, frame) -> None:
+        self.tree = ttk.Treeview(frame, columns=COLUMNS, show="headings",
                                  selectmode="extended")
         for column in COLUMNS:
             self.tree.heading(column, text=COLUMN_HEADERS[column],
@@ -130,15 +143,50 @@ class MainWindow(tk.Tk):
                   "speed": 100, "eta": 90, "path": 240}
         for column, width in widths.items():
             self.tree.column(column, width=width, anchor="w")
-        scrollbar = ttk.Scrollbar(content, orient="vertical",
+        scrollbar = ttk.Scrollbar(frame, orient="vertical",
                                   command=self.tree.yview)
         self.tree.configure(yscrollcommand=scrollbar.set)
         self.tree.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         self.tree.bind("<Double-1>", lambda _event: self.action_open_folder())
         self.tree.bind("<Button-3>", self._show_context_menu)
-        self._sort_state = {"column": "title", "reverse": False}
-        self._build_context_menu()
+
+    def _build_log_panel(self, frame) -> None:
+        header = ttk.Frame(frame)
+        header.pack(fill="x", pady=(8, 4))
+        ttk.Label(header, text="运行日志", style="Title.TLabel").pack(side="left")
+        ttk.Button(header, text="清空日志",
+                   command=self._clear_logs).pack(side="right")
+        self.log_text = tk.Text(
+            frame, height=10, wrap="word", relief="solid", borderwidth=1,
+            font=("Consolas", 9), bg=self.colors["surface"],
+            fg=self.colors["text"], insertbackground=self.colors["text"],
+            state="disabled")
+        log_scroll = ttk.Scrollbar(frame, orient="vertical",
+                                   command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=log_scroll.set)
+        self.log_text.pack(side="left", fill="both", expand=True)
+        log_scroll.pack(side="right", fill="y")
+        level_colors = {
+            "DEBUG": self.colors["muted"], "INFO": self.colors["text"],
+            "WARNING": self.colors["warning"], "ERROR": self.colors["danger"]}
+        for level, color in level_colors.items():
+            self.log_text.tag_config(level, foreground=color)
+
+    def _clear_logs(self) -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+
+    def _drain_logs(self) -> None:
+        entries = self.manager.log_hub.drain()
+        if not entries:
+            return
+        self.log_text.configure(state="normal")
+        for entry in entries:
+            self.log_text.insert("end", entry.render() + "\n", entry.level)
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
 
     def _build_context_menu(self) -> None:
         self.context_menu = tk.Menu(self, tearoff=0)
@@ -318,6 +366,7 @@ class MainWindow(tk.Tk):
 
     def _tick(self) -> None:
         self.refresh_table()
+        self._drain_logs()
         if self.mini_window and self.mini_window.winfo_exists():
             self.mini_window.refresh()
         self.after(1000, self._tick)

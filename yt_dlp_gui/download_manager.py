@@ -8,8 +8,10 @@
 
 from __future__ import annotations
 
+import shutil
 import threading
 import time
+import traceback
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,6 +19,8 @@ from typing import Optional
 
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadCancelled
+
+from .log_bridge import LogHub
 
 
 # 格式预设 → yt-dlp format 表达式
@@ -80,6 +84,8 @@ class DownloadManager:
         self._lock = threading.Lock()
         self._semaphore = threading.Semaphore(settings.max_concurrent)
         self._on_change = None
+        self.log_hub = LogHub()
+        self.log_hub.log("INFO", "system", "下载管理器已初始化")
 
     def set_change_listener(self, callback) -> None:
         self._on_change = callback
@@ -104,6 +110,7 @@ class DownloadManager:
             task = DownloadTask(url=url, format_preset=format_preset)
             with self._lock:
                 self._tasks.append(task)
+            self.log_hub.log("INFO", "queue", f"新建任务：{url}（预设 {format_preset}）")
             worker = threading.Thread(target=self._run_task,
                                       args=(task, extra or {}), daemon=True)
             worker.start()
@@ -115,6 +122,7 @@ class DownloadManager:
         task = self.get_task(task_id)
         if task and task.status == "downloading":
             task.cancel_requested = True
+            self.log_hub.log("INFO", task_id, "用户请求暂停，等待下载器响应…")
 
     def resume_task(self, task_id: str) -> None:
         task = self.get_task(task_id)
@@ -122,6 +130,7 @@ class DownloadManager:
             task.cancel_requested = False
             task.status = "queued"
             task.error = ""
+            self.log_hub.log("INFO", task_id, f"恢复任务：{task.url}")
             worker = threading.Thread(target=self._run_task,
                                       args=(task, {}), daemon=True)
             worker.start()
@@ -132,6 +141,7 @@ class DownloadManager:
         if task and task.status in ("queued", "downloading", "paused"):
             task.cancel_requested = True
             task.status = "cancelled"
+            self.log_hub.log("WARNING", task_id, "任务已取消")
             self._notify()
 
     def remove_task(self, task_id: str) -> None:
@@ -142,21 +152,71 @@ class DownloadManager:
     def retry_task(self, task_id: str) -> None:
         self.resume_task(task_id)
 
+    def ffmpeg_available(self) -> bool:
+        """探测 ffmpeg 是否可用：显式路径优先，其次 PATH。"""
+        location = self._settings.ffmpeg_location
+        if location:
+            exe_name = "ffmpeg.exe" if shutil.which("cmd") else "ffmpeg"
+            candidate = Path(location) / exe_name
+            if candidate.exists() or Path(location).is_file():
+                return True
+        return shutil.which("ffmpeg") is not None
+
+    def _resolve_proxy(self) -> str:
+        """解析代理：显式配置优先，其次 Windows 注册表系统代理，最后环境变量。"""
+        if self._settings.proxy:
+            return self._settings.proxy
+        proxy = self._registry_proxy()
+        if proxy:
+            return proxy
+        return ""
+
+    @staticmethod
+    def _registry_proxy() -> str:
+        """读取 Windows 注册表中的系统代理设置（跨平台时静默回退）。"""
+        try:
+            import winreg
+        except ImportError:
+            return ""
+        try:
+            sub_key = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, sub_key) as key:
+                enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
+                if not enabled:
+                    return ""
+                server, _ = winreg.QueryValueEx(key, "ProxyServer")
+            if "=" in server:
+                for part in server.split(";"):
+                    if part.lower().startswith(("http=", "https=")):
+                        return part.split("=", 1)[1]
+            return server if "://" in server else f"http://{server}"
+        except OSError:
+            return ""
+
     def _build_options(self, task: DownloadTask, extra: dict) -> dict:
         """根据设置与任务构造 YoutubeDL 参数字典。"""
         settings = self._settings
         output_template = str(Path(settings.download_dir) / "%(title)s.%(ext)s")
+        selected_format = FORMAT_PRESETS.get(task.format_preset, FORMAT_PRESETS["best"])
+        if not self.ffmpeg_available() and not task.is_audio:
+            selected_format = "best[acodec!=none][vcodec!=none]/best"
+            self.log_hub.log(
+                "WARNING", task.task_id,
+                "未检测到 ffmpeg，已自动回退为含音轨的单文件格式（无法合并分离流）")
         options = {
-            "format": FORMAT_PRESETS.get(task.format_preset, FORMAT_PRESETS["best"]),
+            "format": selected_format,
             "outtmpl": {"default": output_template},
             "noprogress": True,
             "ignoreerrors": False,
             "retries": 5,
             "continuedl": True,
+            "logger": self.log_hub.create_logger(task.task_id),
             "progress_hooks": [lambda hook: self._progress_hook(task, hook)],
         }
-        if settings.proxy:
-            options["proxy"] = settings.proxy
+        proxy = self._resolve_proxy()
+        if proxy:
+            options["proxy"] = proxy
+            self.log_hub.log("INFO", task.task_id, f"使用代理：{proxy}")
         if settings.ratelimit:
             options["ratelimit"] = self._parse_rate(settings.ratelimit)
         if settings.ffmpeg_location:
@@ -219,6 +279,7 @@ class DownloadManager:
             if task.cancel_requested or task.status == "cancelled":
                 return
             task.status = "downloading"
+            self.log_hub.log("INFO", task.task_id, f"开始下载：{task.url}")
             self._notify()
             options = self._build_options(task, extra)
             try:
@@ -231,12 +292,18 @@ class DownloadManager:
                 if not task.cancel_requested:
                     task.status = "completed"
                     task.progress = 100.0
+                    self.log_hub.log(
+                        "INFO", task.task_id, f"下载完成：{task.filepath}")
             except DownloadCancelled:
-                pass
-            except Exception as exc:  # 网络/解析/后处理错误统一回写
+                self.log_hub.log(
+                    "INFO", task.task_id, "下载已停止，临时文件已保留，可随时续传")
+            except Exception as exc:
                 if task.status != "cancelled":
                     task.status = "failed"
                     task.error = str(exc)[:300]
+                    self.log_hub.log("ERROR", task.task_id, f"下载失败：{exc}")
+                    self.log_hub.log(
+                        "DEBUG", task.task_id, traceback.format_exc().rstrip())
             finally:
                 task.speed = 0.0
                 self._notify()
